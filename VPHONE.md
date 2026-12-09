@@ -148,9 +148,21 @@ cannot be written`). A service spins on the refused op (TXM `selector 38 → err
 42`, ~9000×/s), so backboardd/SpringBoard never finish and `apple-gfx` is never
 driven — a QMP screendump shows QEMU's "Guest has not initialized the display
 (yet)." placeholder. This is the SEP/secure-storage platform-fidelity gap that a
-real-hardware-emulating stack (Virtualization.framework) avoids; fixing it needs
-faking SEP secure nonce storage, or patching the TXM/kernel to treat the
-"not supported" result as success.
+real-hardware-emulating stack (Virtualization.framework) avoids; fixing it is harder than it looks.
+
+I fully reverse-engineered the TXM path: the GENTER call stubs (bootkc
+`0x94f4780`/`0x94f47d4`), the TXM GL2 dispatch jump table (`txm` `0x1702b43c`,
+indexed by selector-1), and **selector 38's handler (`txm 0x1702b068` → the
+AP-nonce op `0x1702c3e0`/`0x17022b10`)**. Patching that handler to return
+success (`txm 0x1702b080` → `mov x0,#0`) **does stop the loop (0 errors)** — but
+the boot then panics `initproc failed to start — exit reason namespace 3
+(CODESIGNING)` right after `AppleMobileApNonce::start`. So the AP nonce is
+genuinely *consumed* by code-signing; faking it with no/zero data breaks launchd.
+Before the patch, selector-38 *failing* was tolerated (code-sign fell back to the
+trust cache) and launchd + 68 daemons ran — the loop is a separate consumer that
+hard-retries the nonce. The clean fix therefore requires the nonce to be *real*:
+**emulate SEP secure nonce storage** (the image4 anti-replay "magazines" that
+fail `ENOENT`), which is a real new platform feature, not a one-line patch.
 
 ## Kernel patches
 
