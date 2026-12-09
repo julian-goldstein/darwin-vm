@@ -4,6 +4,17 @@ import struct
 import argparse
 
 SUPPORTED_DRIVERS=[b'AppleARM', b'aic', b'arm-io', b'uart-1,samsung']
+
+# Drivers we keep when the device tree describes Apple's virtual platform
+# (vphone600ap/ vresearch101ap from a cloudOS IPSW) instead of a real SoC.
+# The virtual platform uses a GICv3 and PL011 instead of an AIC and Samsung UART.
+VIRT_SUPPORTED_DRIVERS=[
+  b'AppleVirtualPlatformARM', b'gic,vmapple', b'ARM,gicv3', b'arm-io', b'arm,pl011',
+  b'ARM,pl031', b'ARM,psci', b'ARM,v8', b'ARM,pl061', b'qemu,pvpanic-mmio',
+  b'pcie,vmapple', b'aes,s8000', b'paravirtualizedgraphics',
+]
+VIRT_DRAM_BASE = 0x800000000
+VIRT_DRAM_SIZE = 0x200000000
 FREQUENCY = "u32:0x100000"
 IBOOT_NAME="qemu-sptm"
 
@@ -101,9 +112,9 @@ def decode_node(dt,node):
 
   return our_size
 
-def del_compat(d):
+def del_compat(d, supported=SUPPORTED_DRIVERS):
   for c in d.children:
-    del_compat(c)
+    del_compat(c, supported)
 
   if 'compatible' in d.props:
     # Device tree compatible fields will be str or bytes (if the underlying
@@ -116,7 +127,7 @@ def del_compat(d):
     if type(compat) == str:
       compat = compat.encode('utf8')
 
-    if not any(x in compat for x in SUPPORTED_DRIVERS):
+    if not any(x in compat for x in supported):
       del d.props['compatible']
 
 def fixup_aic(aic):
@@ -150,7 +161,8 @@ def fixup_sptm(d):
   m.props['slide'] = struct.pack("<QQ", 0,0)
 
   # Skip the iommu init stuff (gfx-shared-region-base & friends)
-  d['arm-io'].remove_child('sgx')
+  if 'sgx' in d['arm-io']:
+    d['arm-io'].remove_child('sgx')
 
 def get_platform_name(d):
   compat = d['arm-io'].props['compatible']
@@ -197,7 +209,106 @@ def create_tunnel_devices(d):
   for i in range(NUM_TUNNEL_DEVICES):
     d['arm-io'].children.append(copy_uart(f'{TUNNEL_DEVICE_PREFIX}{i}', d['arm-io']['uart0'], i+1))
 
+def is_virtual_platform(d):
+  compat = d['arm-io'].props.get('compatible', b'')
+  if type(compat) == str:
+    compat = compat.encode('utf8')
+  return b'vmapple' in compat
+
+def set_freq(node, key, hz):
+  # Keep whatever width the device tree already uses for this property
+  old = node.props.get(key)
+  if type(old) == str and old.startswith("u64:"):
+    node.props[key] = f"u64:{hex(hz)}"
+  else:
+    node.props[key] = f"u32:{hex(hz)}"
+
+'''
+iBoot replaces placeholder property values like "syscfg/kmtp" or
+"syscfg/SrNm/0x20,zeroes/0x20" with data from syscfg (or, on the virtual
+platform, from the "tag-XXXX" properties of the product's gestalt variant).
+XNU panics on some of them if they are left as strings (eg. kern.max_task_pmem
+must be 4 or 8 bytes), so do the same substitution here.
+'''
+def resolve_placeholders(d):
+  tags = {}
+  for c in d['product'].children:
+    compat = c.props.get('compatible', '')
+    if compat == 'gestalt-variant-list' and len(c.children) > 0:
+      for k, v in c.children[0].props.items():
+        if k.startswith('tag-'):
+          tags[k[4:]] = v
+
+  def resolve(v):
+    fallback = None
+    for part in v.split(','):
+      fields = part.split('/')
+      if fields[0] == 'syscfg' and len(fields) >= 2 and fields[1] in tags:
+        return tags[fields[1]]
+      if fields[0] == 'zeroes' and len(fields) == 2:
+        fallback = b'\x00' * int(fields[1], 0)
+      elif fields[0] in ['syscfg', 'macaddr'] and len(fields) == 3 and fallback is None:
+        fallback = b'\x00' * int(fields[2], 0)
+    return fallback if fallback is not None else "u32:0x0"
+
+  def walk(n):
+    for k, v in n.props.items():
+      if type(v) == str and (v.startswith('syscfg/') or v.startswith('macaddr/')):
+        n.props[k] = resolve(v)
+    for c in n.children:
+      walk(c)
+
+  walk(d)
+
+'''
+fixup_virtual prepares a device tree for Apple's virtual platform (the one
+Virtualization.framework exposes, eg. vphone600ap). There is no AIC, AMCC, or
+Samsung UART here: the kernel expects a GICv3, a PL011, and paravirtualized
+devices, most of which Qemu already has device models for.
+'''
+def fixup_virtual(d, nvram_file):
+  d.props['platform-name'] = get_platform_name(d)
+  chosen = d['chosen']
+  chosen.props['dram-base'] = f"u64:{hex(VIRT_DRAM_BASE)}"
+  chosen.props['dram-size'] = f"u64:{hex(VIRT_DRAM_SIZE)}"
+  chosen.props['firmware-version'] = IBOOT_NAME
+  chosen.props['system-firmware-version'] = IBOOT_NAME
+  chosen.props['random-seed'] = b'A' * len(chosen.props['random-seed'])
+  chosen.props['kernel-ctrr-to-be-enabled'] = "u32:0"
+  chosen.props['nvram-bank-count'] = "u32:1"
+  chosen.props['nvram-current-bank'] = "u32:1"
+  chosen.props['nvram-proxy-data'] = nvram_file.read()
+  chosen.props['nvram-total-size'] = f"u32:{len(chosen.props['nvram-proxy-data'])}"
+  chosen.props['nvram-bank-size']  = f"u32:{len(chosen.props['nvram-proxy-data'])}"
+
+  # iBoot normally prunes the cpu list down to however many vCPUs the VM has.
+  # We only boot one.
+  cpus = d['cpus']
+  cpus.children = [c for c in cpus.children if c.props['name'] == 'cpu0']
+  cpu0 = cpus['cpu0']
+  cpu0.props['state'] = "running"
+  for k in ['memory-frequency', 'peripheral-frequency', 'fixed-frequency',
+            'clock-frequency', 'timebase-frequency', 'bus-frequency']:
+    set_freq(cpu0, k, int(FREQUENCY.split(':')[1], 0))
+
+  d['defaults'].props['serial-device'] = d['arm-io']['uart0'].props['AAPL,phandle']
+  d['defaults'].props['vmm-present'] = "u32:1"
+
+  # iBoot tells userspace how to scale boot artwork (Apple logo, progress bar).
+  # Left at zero, restored_external draws at scale 0, ie. nothing.
+  chosen.props['display-scale'] = "u32:2"
+  chosen.props['display-boot-rotation'] = "u32:0"
+
+  resolve_placeholders(d)
+  del_compat(d, VIRT_SUPPORTED_DRIVERS)
+  fixup_sptm(d)
+  if 'secure-root-prefix' in d.props:
+    del d.props['secure-root-prefix']
+
 def fixup(d, nvram_file, disable_network):
+  if is_virtual_platform(d):
+    return fixup_virtual(d, nvram_file)
+
   d.props['platform-name'] = get_platform_name(d)
   soc_gen = get_soc_gen(d)
 

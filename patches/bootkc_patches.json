@@ -1,0 +1,12 @@
+{
+  "target": "vphone600ap bootkc (cloudOS 26.4 beta, RELEASE_ARM64_VRESEARCH1, xnu-12377)",
+  "note": "Static vaddrs in the apfs kext / bootkc (chained-fixup fileset). apfs __TEXT_EXEC = 0x8ac81a0-0x8c0fcf0. Apply with tools/kpatch.py. Add the deterministic KASLR slide (0x20000000 for bootkc.debug) for runtime addresses.",
+  "patches": [
+    {"id": 1, "name": "seal-check",        "vaddr": "0x8b69e00", "word": "0xd503201f", "orig": "tbnz w8,#5,...", "desc": "NOP the apfs_vfsop_mount 'Rooting from the live fs of a sealed volume' panic branch"},
+    {"id": 2, "name": "arv-import-gate",   "vaddr": "0x8b079c8", "word": "0x14000031", "orig": "cbz w0,0x8b07a8c", "desc": "force the ARV root-hash import gate always-taken (b 0x8b07a8c)"},
+    {"id": 3, "name": "root-hash-auth-a",  "vaddr": "0x8b618a0", "word": "0x52800000", "orig": "...", "desc": "is_root_hash_authentication_required -> mov w0,#0"},
+    {"id": 3, "name": "root-hash-auth-b",  "vaddr": "0x8b618a4", "word": "0xd65f03c0", "orig": "...", "desc": "is_root_hash_authentication_required -> ret"},
+    {"id": 4, "name": "rootvp-panic",      "vaddr": "0x9186b78", "word": "0x17ffffa6", "orig": "...", "desc": "bypass bsd_init rootvp-not-authenticated panic (b 0x9186a10)"},
+    {"id": 5, "name": "ramdisk-path-force","vaddr": "0x8b1cb50", "word": "0xd503201f", "orig": "cbz ...", "desc": "LEGACY hack: force container_rootmount boot-from-ramdisk path (needs rd=disk0). Superseded by attaching the disk as plain virtio-blk-pci."}
+  ]
+}

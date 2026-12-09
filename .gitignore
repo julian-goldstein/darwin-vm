@@ -1,3 +1,19 @@
 .DS_Store
+__pycache__/
+*.pyc
+
+# Original darwin-vm firmware staging (Apple-copyrighted, large)
 firmware
 ipsw_db
+sysroot
+
+# vphone firmware staging: keep only scripts + the demo screenshot.
+# Everything else (kernelcache, dyld cache, disk images, trust caches,
+# device trees, ramdisks, SPTM/TXM, the 68 GB ios/ install) stays out of git.
+firmware-vphone/*
+!firmware-vphone/*.sh
+!firmware-vphone/first-boot-screenshot.png
+
+# QEMU build output
+qemu-sptm/build-vphone/
+build-vphone/
