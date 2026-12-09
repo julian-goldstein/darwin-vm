@@ -114,6 +114,44 @@ cycle → disk-root directly; (C) chroot-pivot — boot a small (<4 GB) md0, let
 content scheme publish the disk's `disk1s1`/`disk1s3`, then a custom PID 1
 mounts them and `chroot`/`exec`s the disk's launchd.
 
+
+## Breakthrough: the chroot-pivot (full iOS boots, SpringBoard launches)
+
+The disk-root deadlock and the 4 GiB md limit both block running the 19 GB System
+directly. The working path: boot a **small (<4 GB) RAM-disk root** (so the apfs
+content scheme publishes the disk's `disk1s1`=System and `disk1s3`=Data), and
+replace the ramdisk's `/sbin/launchd` with a custom **PID 1** (`tools/pivinit.c`)
+that mounts those volumes, mounts devfs (via the `mount(2)` syscall — the ramdisk
+has no `mount_devfs` helper), `chroot`s into the System, and `exec`s the disk's
+launchd. The full OS then runs from the disk while the kernel is rooted from RAM.
+
+Build the init with `clang -arch arm64` + `xcrun vtool -set-build-version ios …`
+(no iOS SDK needed) + ad-hoc `codesign`; add its cdhash to the merged trust cache.
+Write edits onto the sealed System volume **from inside the guest** (which runs as
+root; host-side `mount_apfs -o rw` is denied).
+
+Walls cleared along the way: devfs in the chroot (else initproc can't open
+`/dev/null`); and the **AMFI launch constraints** that SIGKILLed every service
+(`parent has changed`, because the pivinit→launchd exec rewrites PID 1's image) —
+fixed by stripping xpcproxy's embedded launch constraints
+(`codesign --remove-signature; codesign -f -s -`) and writing it back in-guest.
+
+Result: the real iOS boot runs — **68 distinct Apple daemons launch, SpringBoard
+and backboardd start**, SIGKILLs drop 581→0.
+
+### Remaining wall (not yet solved): TXM image4-nonce gap
+
+The virtual EL1/GL2 TXM (Apple's real `txm` binary) refuses image4
+nonce/anti-replay operations (`writing anti-replay state not supported in this
+environment`; `AppleImage4: failed to read nonce slot data` / `magazine data
+cannot be written`). A service spins on the refused op (TXM `selector 38 → err
+42`, ~9000×/s), so backboardd/SpringBoard never finish and `apple-gfx` is never
+driven — a QMP screendump shows QEMU's "Guest has not initialized the display
+(yet)." placeholder. This is the SEP/secure-storage platform-fidelity gap that a
+real-hardware-emulating stack (Virtualization.framework) avoids; fixing it needs
+faking SEP secure nonce storage, or patching the TXM/kernel to treat the
+"not supported" result as success.
+
 ## Kernel patches
 
 All against the `vphone600ap` bootkc (chained-fixup fileset kernelcache).
