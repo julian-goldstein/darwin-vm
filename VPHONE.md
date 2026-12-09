@@ -164,6 +164,64 @@ hard-retries the nonce. The clean fix therefore requires the nonce to be *real*:
 **emulate SEP secure nonce storage** (the image4 anti-replay "magazines" that
 fail `ENOENT`), which is a real new platform feature, not a one-line patch.
 
+### Session 2 findings: code-sign wall cleared, loop isolated to the SEP gap
+
+Two walls stood between "daemons run" and "SpringBoard renders". The first is now
+**solved**; the second is pinned down precisely and confirmed to be the SEP gap.
+
+**1. Code-signing (solved — SpringBoard now launches).** Once the AP-nonce loop was
+worked around long enough, SpringBoard spawned (pid 7) but was killed after ~149 ms
+with `OS_REASON_CODESIGNING` code `0x2` = `CODESIGNING_INVALID_PAGE` — a page whose
+hash isn't trusted, in some framework/plugin it loads (its own cdhash and the whole
+dyld shared cache were already in the trust cache). Fix: a **complete trust cache**
+built from *every* Mach-O on the disk, not just the install's subset. `tools/build_trustcache.py`
+walks the mounted System volume, parses each Mach-O's `LC_CODE_SIGNATURE` →
+`CodeDirectory` → cdhash (sha256, 20-byte), and emits a v1 trust cache; merge it
+with the existing `pivot3.tc` (union) → `big.tc` (4185 entries). With `big.tc` the
+`INVALID_PAGE` kills vanish (0 codesigning panics) and SpringBoard + backboardd both
+reach launch. The disk mounts read-only on the host via
+`hdiutil attach -readonly -nomount <disk3.img>` then `mount_apfs -o rdonly /dev/diskNs1`
+(host *rw* mount is still denied; ro works).
+
+**2. The AP-nonce loop (pinned to the SEP gap).** With code-sign fixed, the sole
+remaining blocker is the selector-38 retry loop CPU-starving the **single hardcoded
+CPU** (`darwin.c mc->max_cpus = 1`; the GIC/AIC/timers/DT are all single-core — 2 CPUs
+is a rewrite, not a tweak), so SpringBoard/backboardd sit at the `xpcproxy` spawn
+stage. The loop is **strictly linear/infinite** (sampled 0.65M→1.46M→2.27M→3.07M
+calls over 5 min, never plateauing) and begins exactly as the SpringBoard/backboardd
+graphics stack launches — so a service in that essential stack polls the nonce.
+
+QEMU emulates the GXF boundary host-side (`HELPER(genter)` as `EXCP_GENTER` in
+`helper.c`, `HELPER(gexit)` in `tcg/translate-gxf.c`), giving a clean place to
+inspect every kernel↔GL2 call with `cpu_memory_rw_debug`. Using it, the loop was
+**cleanly identified**: at GENTER the kernel request sits at `x25` with the selector
+word at `req[0]==38` and `req[1]==0x12`; legit nonce calls instead carry the selector
+at `req[2]` behind a named `"com.apple.*"` header (`req[0]==2`), so `req[0]==38`
+distinguishes them perfectly. But **stopping** the loop resisted every stateless
+intercept tried:
+- TXM binary patches keyed on `x24`/`x21`/`[x20+0x20]` all either miss the loop or
+  also hit initproc's legit nonce call (same `x24=0x4000`, same `x21=0xfffffdf0`
+  range) → `CODESIGNING` panic. `big.tc` does **not** rescue this — initproc's AMFI
+  nonce call still requires `42`, not an error.
+- A counter is blocked: the GL2 TXM context and the kernel's TXM-call dispatcher both
+  run in a restricted MMU/physmap mode where kernel-VA `__DATA` writes fault
+  (`Unexpected fault in kernel physical aperture`); GL2 has no writable scratch.
+- Host-side result-flipping fails because the loop's stop-condition is **not** a plain
+  status: the kernel request (`[x25]=38`) is *transformed* by the SPTM dispatcher into
+  a different GL2-heap structure (the TXM handler's `x25` is the selector *value* 38,
+  not a pointer; its request is `x20`, unrelated layout). The `42` appears only in the
+  TXM's log string — not in `x19`/`x20`/`x22`/`x25` buffers, not in the kernel-side
+  response buffers (all-zero at GEXIT, filled later), and not in the GEXIT registers
+  (`x0=0x700000000`, `x1=1`). Zeroing `x1` at the loop's GEXIT did nothing.
+
+Conclusion: the consumer is waiting for a *real* anti-replay nonce that only a SEP can
+mint; there is no status code to spoof. This re-confirms the Session-1 verdict — the
+fix is **SEP secure-nonce emulation**, now additionally bounded by: (a) code-sign is
+no longer in the way (`big.tc`), and (b) the host-side GXF hook in QEMU is the right
+injection point for a synthetic nonce response once its format is reverse-engineered.
+The Session-2 QEMU GXF instrumentation was exploratory and has been reverted; the
+mechanism (GENTER exception + GEXIT helper, `cpu_memory_rw_debug`) is recorded here.
+
 ## Kernel patches
 
 All against the `vphone600ap` bootkc (chained-fixup fileset kernelcache).
@@ -218,6 +276,11 @@ stubs must be signed with `-i <expected.identifier>`.
 - `tools/merge_tc.py` — merges trust caches (v1: 24-byte header + 22-byte
   entries = 20-byte cdhash + hashType 2 + flags 0) so ad-hoc-signed stubs are
   trusted.
+- `tools/build_trustcache.py <mounted-System> <out.tc>` — walks a mounted iOS
+  volume, parses every Mach-O's `LC_CODE_SIGNATURE`/`CodeDirectory` to its
+  sha256 cdhash, and writes a complete v1 trust cache. Union with the existing
+  tc to make `big.tc`, which clears the `CODESIGNING_INVALID_PAGE` kills that
+  stop SpringBoard loading its frameworks/plugins.
 - `tools/xref.py` — standalone xref helper.
 
 ## Scripts (`firmware-vphone/`)
