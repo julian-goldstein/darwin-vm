@@ -219,8 +219,49 @@ mint; there is no status code to spoof. This re-confirms the Session-1 verdict �
 fix is **SEP secure-nonce emulation**, now additionally bounded by: (a) code-sign is
 no longer in the way (`big.tc`), and (b) the host-side GXF hook in QEMU is the right
 injection point for a synthetic nonce response once its format is reverse-engineered.
-The Session-2 QEMU GXF instrumentation was exploratory and has been reverted; the
-mechanism (GENTER exception + GEXIT helper, `cpu_memory_rw_debug`) is recorded here.
+
+### Session 2 BREAKTHROUGH: the AP-nonce loop is stopped — SpringBoard launches
+
+The loop *was* stoppable after all, via a different discriminator than the ones above.
+Logging every selector-38 call at GENTER (`req` = the kernel request at `x25`) showed:
+a **retry** feeds the previous refusal back as `req[5]==0x2a` (42), while a **fresh**
+call (initproc's, which tolerates 42) has `req[5]==0`. So the loop is exactly the
+calls with `req[0]==38, req[1]==0x12, req[3]==5, req[5]==0x2a`, cleanly separable from
+the legit nonce calls that code-sign needs. Returning success (x0=0) to those retries
+ends the loop; returning it to a fresh call still breaks initproc (a zero nonce fails
+code-sign cryptographically — big.tc does not substitute), so the discriminator is
+essential.
+
+Delivered as two pieces (`tools/patch_txm_loopgate.py` + the QEMU GXF commit):
+- **QEMU host side** (`qemu-sptm` `target/arm/helper.c` GENTER, `tcg/translate-gxf.c`
+  GEXIT): detect the retry signature and signal the TXM through **x28** — a register
+  its selector-38 handler does not use. x28 is callee-saved and the kernel relies on
+  it, so set it at GENTER and **restore it at GEXIT** (clobbering it un-restored
+  kernel-data-aborts the txm dispatcher).
+- **TXM binary patch**: selector-38 handler checks `w28==0xDEAD` → `mov x0,#0`
+  (success, ends the poll); else the normal op (42).
+
+Result: loop selector-38 calls drop from ~660k (and climbing) to ~20, **no CPU
+starvation, no panic**; running services jump from ~13 to **~57**, and **SpringBoard
+and backboardd now launch and execute** (SpringBoard reaches pid ≫7, runs ~150 ms).
+
+### Remaining wall (new): SpringBoard code-sign INVALID_PAGE
+
+With the loop gone, SpringBoard crash-loops with `OS_REASON_CODESIGNING` code `0x2`
+(`CODESIGNING_EXIT_REASON_INVALID_PAGE`) after ~150 ms — a code page it loads fails
+hash validation. It is **not** a trust-cache gap for its own binary or plugins (those
+are in `big.tc`; the dyld shared cache is wholly trusted; a 166-plugin spot-check was
+clean) and **not** a launch constraint (those log "not enforcing"). The kill does not
+go through the obvious `cs_invalid_page` printf/`exit_with_reason` site
+(`bootkc 0x8db6c9c` → `0x94fd2e8`), so the exact failing image still needs pinning
+down — likely a framework re-signed inconsistently during install prep, or a lib that
+fails library-validation as non-platform. Candidate fixes: find the image (dyld
+`DYLD_PRINT_*`, or a reliable break on the actual codesigning-exit site) and re-sign /
+add it; or patch the kernel's cs page-in enforcement to tolerate invalid pages. This
+is the first wall *past* the nonce loop — real forward progress.
+
+The Session-2 GXF *instrumentation* (register/memory tracing) was reverted; the
+*gate* (GENTER/GEXIT x28 signalling via `cpu_memory_rw_debug`) is committed.
 
 ## Kernel patches
 
@@ -281,6 +322,11 @@ stubs must be signed with `-i <expected.identifier>`.
   sha256 cdhash, and writes a complete v1 trust cache. Union with the existing
   tc to make `big.tc`, which clears the `CODESIGNING_INVALID_PAGE` kills that
   stop SpringBoard loading its frameworks/plugins.
+- `tools/patch_txm_loopgate.py <txm> <txm_out>` — patches the TXM selector-38
+  handler to return success when `x28==0xDEAD` (the AP-nonce poll loop, as
+  tagged by the QEMU GXF gate) and the normal refusal (42) otherwise, so the
+  loop stops without faking the nonce for the code-sign path. Pairs with the
+  `qemu-sptm` GENTER/GEXIT x28-signalling commit.
 - `tools/xref.py` — standalone xref helper.
 
 ## Scripts (`firmware-vphone/`)
