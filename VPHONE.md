@@ -79,6 +79,41 @@ free, volumes publish), then **pivot root to `disk1s1`**. XNU has no
 BaseSystem/recovery ramdisk to the installed OS. The ramdisk boot already
 reaches a shell with `disk1s1` mountable; wiring up the pivot is the next step.
 
+## Running the OS: the two remaining walls
+
+To reach SpringBoard the 19 GB System volume has to actually run. Both obvious
+routes hit hard kernel-level walls on this platform:
+
+- **Root directly from the disk** → a self-deadlock (above): the apfs
+  volume-enumeration worker and the boot thread's root-device wait form a lock
+  cycle (lldb-confirmed: CPU goes fully idle). `-M darwin` is capped at 1 CPU.
+- **Root from a RAM-disk (`md0`)** → the md device has a **32-bit size
+  truncation**: a ≥4 GiB ramdisk's byte size wraps to a smaller/zero device
+  size, so apfs's `nx_dev_init` rejects it (`device initialization failed: 22`).
+  Isolated empirically: a 3.5 GB container boots; 28 GB and 48 GB (multiples of
+  4 GiB → low 32 bits zero) fail. The loader writes the size as full u64
+  (`set_adt_mmap`), so the truncation is kernel-side in the md/`memdev` setup
+  from the `RAMDisk` ADT entry. The dyld cache alone is 5.9 GB, so the System
+  can't be trimmed under 4 GB.
+
+**File-backed ramdisk (landed in `qemu-sptm`):** `xnuboot_sptm.c` now maps the
+`mmap`'d (MAP_PRIVATE COW) ramdisk buffer as a guest-RAM subregion overlapping
+dram at `rd_base_phys` instead of copying it into anonymous RAM. Host RAM cost
+drops to only the pages the guest touches (shell ramdisk: 0.6 GB RSS at
+`-m 8G`). This makes large ramdisks cheap in RAM — but the kernel's 4 GiB md
+truncation still caps the usable size, so full-OS-in-RAM needs that truncation
+patched first. Note also `dram-size` comes from the DT `chosen/dram-size`
+(default 8 GiB), not `-m`; a large ramdisk needs the DT value bumped and enough
+headroom above the ramdisk (64 GiB dram cleared an early driver null-deref that
+56 GiB did not).
+
+Three routes forward, all substantial: (A) patch the md 4 GiB truncation → full
+System in RAM (cleanest; truncation not yet located statically — needs kernel
+symbols/KDK or dynamic tracing); (B) break the apfs enumeration/root-mount lock
+cycle → disk-root directly; (C) chroot-pivot — boot a small (<4 GB) md0, let the
+content scheme publish the disk's `disk1s1`/`disk1s3`, then a custom PID 1
+mounts them and `chroot`/`exec`s the disk's launchd.
+
 ## Kernel patches
 
 All against the `vphone600ap` bootkc (chained-fixup fileset kernelcache).
