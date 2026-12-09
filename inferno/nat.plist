@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>NAT</key>
+  <dict>
+    <key>Enabled</key>
+    <integer>1</integer>
+    <key>PrimaryInterface</key>
+    <dict>
+      <key>Enabled</key>
+      <integer>1</integer>
+    </dict>
+    <key>SharingDevices</key>
+    <array>
+      <string>en4</string>
+      <string>en5</string>
+      <string>en6</string>
+    </array>
+  </dict>
+</dict>
+</plist>
